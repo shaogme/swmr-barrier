@@ -1,7 +1,6 @@
-use crate::BarrierError;
-#[cfg(not(feature = "loom"))]
+#[cfg(not(swmr_loom))]
 use core::sync::atomic::{Ordering::SeqCst, fence};
-#[cfg(feature = "loom")]
+#[cfg(swmr_loom)]
 use loom::sync::atomic::{Ordering::SeqCst, fence};
 
 #[inline]
@@ -9,9 +8,9 @@ pub(crate) fn full_fence() {
     fence(SeqCst);
 }
 
-#[cfg(all(not(feature = "loom"), target_os = "linux"))]
+#[cfg(all(not(swmr_loom), target_os = "linux"))]
 mod os {
-    use super::BarrierError;
+    use crate::{AcceleratedKind, BarrierError, InitPolicy, ProbeError};
     use libc::{__errno_location, SYS_membarrier, c_int, c_long, syscall};
 
     const QUERY: c_int = 0;
@@ -37,39 +36,55 @@ mod os {
     }
 
     impl Accelerated {
-        pub(crate) fn try_init() -> Result<Self, BarrierError> {
-            Self::select(call)
+        pub(crate) fn probe(
+            policy: InitPolicy,
+            private_failure: &mut Option<ProbeError>,
+        ) -> Result<Self, ProbeError> {
+            Self::select(policy, private_failure, call)
         }
 
         fn select(
+            policy: InitPolicy,
+            private_failure: &mut Option<ProbeError>,
             mut syscall: impl FnMut(c_int) -> Result<c_long, i32>,
-        ) -> Result<Self, BarrierError> {
-            let mask = syscall(QUERY).map_err(BarrierError::QueryFailed)? as c_int;
-            let mut error = BarrierError::Unsupported;
+        ) -> Result<Self, ProbeError> {
+            let mask = syscall(QUERY).map_err(ProbeError::Query)? as c_int;
+            let global = mask & GLOBAL != 0;
+            let allow_global = global && policy == InitPolicy::AllowGlobal;
 
             if mask & PRIVATE_EXPEDITED != 0 {
-                // Registration is process-wide and may be repeated. Also try
-                // the command itself: a sandbox may permit query/registration
-                // without permitting the barrier command.
-                match syscall(REGISTER_PRIVATE_EXPEDITED) {
-                    Ok(_) => match syscall(PRIVATE_EXPEDITED) {
-                        Ok(_) => {
-                            return Ok(Self {
-                                command: PRIVATE_EXPEDITED,
-                            });
-                        }
-                        Err(errno) => error = BarrierError::HeavyBarrierFailed(errno),
-                    },
-                    Err(errno) => error = BarrierError::RegistrationFailed(errno),
+                // Registration is process-wide and may be repeated. A successful
+                // registration does not imply the barrier itself is permitted.
+                let trial = syscall(REGISTER_PRIVATE_EXPEDITED)
+                    .map_err(ProbeError::PrivateRegistration)
+                    .and_then(|_| syscall(PRIVATE_EXPEDITED).map_err(ProbeError::PrivateTrial));
+                match trial {
+                    Ok(_) => {
+                        return Ok(Self {
+                            command: PRIVATE_EXPEDITED,
+                        });
+                    }
+                    Err(error) if allow_global => *private_failure = Some(error),
+                    Err(error) => return Err(error),
                 }
             }
 
-            if mask & GLOBAL != 0 {
-                syscall(GLOBAL).map_err(BarrierError::HeavyBarrierFailed)?;
-                return Ok(Self { command: GLOBAL });
+            if allow_global {
+                syscall(GLOBAL).map_err(ProbeError::GlobalTrial)?;
+                Ok(Self { command: GLOBAL })
+            } else if global {
+                Err(ProbeError::GlobalDisallowed)
+            } else {
+                Err(ProbeError::Unsupported)
             }
+        }
 
-            Err(error)
+        pub(crate) fn kind(&self) -> AcceleratedKind {
+            match self.command {
+                PRIVATE_EXPEDITED => AcceleratedKind::LinuxPrivateExpedited,
+                GLOBAL => AcceleratedKind::LinuxGlobal,
+                _ => unreachable!("only validated commands can be selected"),
+            }
         }
 
         pub(crate) fn try_heavy(&self) -> Result<(), BarrierError> {
@@ -89,91 +104,155 @@ mod os {
     #[cfg(test)]
     mod tests {
         use super::{
-            Accelerated, BarrierError, GLOBAL, PRIVATE_EXPEDITED, QUERY,
-            REGISTER_PRIVATE_EXPEDITED, c_int, c_long,
+            Accelerated, AcceleratedKind, BarrierError, GLOBAL,
+            InitPolicy::{self, AllowGlobal, ProcessOnly},
+            PRIVATE_EXPEDITED, ProbeError, QUERY, REGISTER_PRIVATE_EXPEDITED, c_int, c_long,
         };
-        use libc::{ENOSYS, EPERM};
+        use libc::{ENOMEM, ENOSYS, EPERM};
 
-        fn select(steps: &[(c_int, Result<c_long, i32>)]) -> Result<Accelerated, BarrierError> {
+        const BOTH: c_long = (PRIVATE_EXPEDITED | GLOBAL) as c_long;
+
+        fn select(
+            policy: InitPolicy,
+            steps: &[(c_int, Result<c_long, i32>)],
+        ) -> (Result<Accelerated, ProbeError>, Option<ProbeError>) {
             let mut steps = steps.iter();
-            let result = Accelerated::select(|command| {
+            let mut prior = None;
+            let result = Accelerated::select(policy, &mut prior, |command| {
                 let (expected, response) = steps.next().expect("unexpected syscall");
                 assert_eq!(command, *expected);
                 *response
             });
             assert!(steps.next().is_none());
-            result
+            (result, prior)
         }
 
         #[test]
-        fn private_selected_and_execution_error_propagated() {
-            let backend = select(&[
-                (QUERY, Ok((PRIVATE_EXPEDITED | GLOBAL).into())),
-                (REGISTER_PRIVATE_EXPEDITED, Ok(0)),
-                (PRIVATE_EXPEDITED, Ok(0)),
-            ])
-            .unwrap();
-            assert_eq!(backend.command, PRIVATE_EXPEDITED);
-            assert_eq!(
-                backend.heavy_with(|command| {
-                    assert_eq!(command, PRIVATE_EXPEDITED);
-                    Err(EPERM)
-                }),
-                Err(BarrierError::HeavyBarrierFailed(EPERM))
-            );
-        }
-
-        #[test]
-        fn global_only_and_private_denial_fall_back_during_init() {
-            for steps in [
-                &[(QUERY, Ok(GLOBAL.into())), (GLOBAL, Ok(0))][..],
-                &[
-                    (QUERY, Ok((PRIVATE_EXPEDITED | GLOBAL).into())),
-                    (REGISTER_PRIVATE_EXPEDITED, Err(EPERM)),
-                    (GLOBAL, Ok(0)),
-                ],
-                &[
-                    (QUERY, Ok((PRIVATE_EXPEDITED | GLOBAL).into())),
-                    (REGISTER_PRIVATE_EXPEDITED, Ok(0)),
-                    (PRIVATE_EXPEDITED, Err(EPERM)),
-                    (GLOBAL, Ok(0)),
-                ],
-            ] {
-                assert_eq!(select(steps).unwrap().command, GLOBAL);
+        fn runtime_failure_preserves_private_selection() {
+            for policy in [AllowGlobal, ProcessOnly] {
+                let (result, prior) = select(
+                    policy,
+                    &[
+                        (QUERY, Ok(BOTH)),
+                        (REGISTER_PRIVATE_EXPEDITED, Ok(0)),
+                        (PRIVATE_EXPEDITED, Ok(0)),
+                    ],
+                );
+                let backend = result.unwrap();
+                assert!(prior.is_none());
+                assert_eq!(backend.kind(), AcceleratedKind::LinuxPrivateExpedited);
+                assert_eq!(
+                    backend.heavy_with(|command| {
+                        assert_eq!(command, PRIVATE_EXPEDITED);
+                        Err(ENOMEM)
+                    }),
+                    Err(BarrierError::HeavyBarrierFailed(ENOMEM))
+                );
+                backend
+                    .heavy_with(|command| {
+                        assert_eq!(command, PRIVATE_EXPEDITED);
+                        Ok(0)
+                    })
+                    .unwrap();
             }
         }
 
         #[test]
-        fn init_reports_no_backend_and_os_errors() {
-            assert_eq!(
-                select(&[(QUERY, Ok(0))]).unwrap_err(),
-                BarrierError::Unsupported
-            );
-            assert_eq!(
-                select(&[(QUERY, Err(ENOSYS))]).unwrap_err(),
-                BarrierError::QueryFailed(ENOSYS)
-            );
-            assert_eq!(
-                select(&[
-                    (QUERY, Ok(PRIVATE_EXPEDITED.into())),
-                    (REGISTER_PRIVATE_EXPEDITED, Err(EPERM)),
-                ])
-                .unwrap_err(),
-                BarrierError::RegistrationFailed(EPERM)
-            );
-            assert_eq!(
-                select(&[(QUERY, Ok(GLOBAL.into())), (GLOBAL, Err(EPERM))]).unwrap_err(),
-                BarrierError::HeavyBarrierFailed(EPERM)
-            );
+        fn process_only_never_trials_global() {
+            let (result, _) = select(ProcessOnly, &[(QUERY, Ok(GLOBAL.into()))]);
+            assert_eq!(result.unwrap_err(), ProbeError::GlobalDisallowed);
+            for (steps, error) in [
+                (
+                    &[(QUERY, Ok(BOTH)), (REGISTER_PRIVATE_EXPEDITED, Err(EPERM))][..],
+                    ProbeError::PrivateRegistration(EPERM),
+                ),
+                (
+                    &[
+                        (QUERY, Ok(BOTH)),
+                        (REGISTER_PRIVATE_EXPEDITED, Ok(0)),
+                        (PRIVATE_EXPEDITED, Err(ENOMEM)),
+                    ][..],
+                    ProbeError::PrivateTrial(ENOMEM),
+                ),
+            ] {
+                let (result, prior) = select(ProcessOnly, steps);
+                assert_eq!(result.unwrap_err(), error);
+                assert!(prior.is_none());
+            }
+        }
+
+        #[test]
+        fn fallback_keeps_both_causes() {
+            for global in [Ok(0), Err(ENOMEM)] {
+                for (steps, failure) in [
+                    (&[(QUERY, Ok(GLOBAL.into())), (GLOBAL, global)][..], None),
+                    (
+                        &[
+                            (QUERY, Ok(BOTH)),
+                            (REGISTER_PRIVATE_EXPEDITED, Err(EPERM)),
+                            (GLOBAL, global),
+                        ][..],
+                        Some(ProbeError::PrivateRegistration(EPERM)),
+                    ),
+                    (
+                        &[
+                            (QUERY, Ok(BOTH)),
+                            (REGISTER_PRIVATE_EXPEDITED, Ok(0)),
+                            (PRIVATE_EXPEDITED, Err(EPERM)),
+                            (GLOBAL, global),
+                        ][..],
+                        Some(ProbeError::PrivateTrial(EPERM)),
+                    ),
+                ] {
+                    let (result, prior) = select(InitPolicy::default(), steps);
+                    assert_eq!(prior, failure);
+                    assert_eq!(
+                        result.map(|backend| backend.kind()),
+                        global
+                            .map(|_| AcceleratedKind::LinuxGlobal)
+                            .map_err(ProbeError::GlobalTrial)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn original_error_mapping_is_preserved() {
+            for (steps, error) in [
+                (&[(QUERY, Ok(0))][..], BarrierError::Unsupported),
+                (
+                    &[(QUERY, Err(ENOSYS))][..],
+                    BarrierError::QueryFailed(ENOSYS),
+                ),
+                (
+                    &[
+                        (QUERY, Ok(PRIVATE_EXPEDITED.into())),
+                        (REGISTER_PRIVATE_EXPEDITED, Err(EPERM)),
+                    ][..],
+                    BarrierError::RegistrationFailed(EPERM),
+                ),
+                (
+                    &[(QUERY, Ok(GLOBAL.into())), (GLOBAL, Err(EPERM))][..],
+                    BarrierError::HeavyBarrierFailed(EPERM),
+                ),
+            ] {
+                assert_eq!(
+                    BarrierError::from(select(AllowGlobal, steps).0.unwrap_err()),
+                    error
+                );
+            }
         }
     }
 }
 
-#[cfg(all(not(feature = "loom"), target_os = "windows"))]
+#[cfg(all(not(swmr_loom), target_os = "windows"))]
 mod os {
-    use super::BarrierError;
+    use crate::{AcceleratedKind, BarrierError, InitPolicy, ProbeError};
     use core::mem::transmute;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::{
+        Foundation::GetLastError,
+        System::LibraryLoader::{GetModuleHandleA, GetProcAddress},
+    };
 
     type Flush = unsafe extern "system" fn();
 
@@ -183,21 +262,32 @@ mod os {
     }
 
     impl Accelerated {
-        pub(crate) fn try_init() -> Result<Self, BarrierError> {
+        pub(crate) fn probe(
+            _policy: InitPolicy,
+            _private_failure: &mut Option<ProbeError>,
+        ) -> Result<Self, ProbeError> {
             // SAFETY: kernel32 is loaded for the lifetime of the process. Both
             // names are NUL-terminated and the export is resolved by exact name.
             let export = unsafe {
                 let kernel32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
                 if kernel32.is_null() {
-                    return Err(BarrierError::Unsupported);
+                    return Err(ProbeError::WindowsModule(GetLastError()));
                 }
-                GetProcAddress(kernel32, c"FlushProcessWriteBuffers".as_ptr().cast())
-            }
-            .ok_or(BarrierError::Unsupported)?;
+                let Some(export) =
+                    GetProcAddress(kernel32, c"FlushProcessWriteBuffers".as_ptr().cast())
+                else {
+                    return Err(ProbeError::WindowsExport(GetLastError()));
+                };
+                export
+            };
             // SAFETY: FlushProcessWriteBuffers has the system ABI, no parameters,
             // and a void return value. GetProcAddress erases that signature.
             let flush = unsafe { transmute::<unsafe extern "system" fn() -> isize, Flush>(export) };
             Ok(Self { flush })
+        }
+
+        pub(crate) fn kind(&self) -> AcceleratedKind {
+            AcceleratedKind::WindowsFlushProcessWriteBuffers
         }
 
         pub(crate) fn try_heavy(&self) -> Result<(), BarrierError> {
@@ -208,16 +298,23 @@ mod os {
     }
 }
 
-#[cfg(any(feature = "loom", not(any(target_os = "linux", target_os = "windows"))))]
+#[cfg(any(swmr_loom, not(any(target_os = "linux", target_os = "windows"))))]
 mod os {
-    use super::BarrierError;
+    use crate::{AcceleratedKind, BarrierError, InitPolicy, ProbeError};
 
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum Accelerated {}
 
     impl Accelerated {
-        pub(crate) fn try_init() -> Result<Self, BarrierError> {
-            Err(BarrierError::Unsupported)
+        pub(crate) fn probe(
+            _policy: InitPolicy,
+            _private_failure: &mut Option<ProbeError>,
+        ) -> Result<Self, ProbeError> {
+            Err(ProbeError::Unsupported)
+        }
+
+        pub(crate) fn kind(&self) -> AcceleratedKind {
+            match *self {}
         }
 
         pub(crate) fn try_heavy(&self) -> Result<(), BarrierError> {

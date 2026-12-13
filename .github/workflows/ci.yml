@@ -10,106 +10,77 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # 1. Standard Compilation & Testing (Windows, Linux, macOS)
-  # 1. 常规编译与测试 (Windows, Linux, macOS)
   test:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked
+      - run: cargo test --locked --lib
+      - run: cargo test --locked --doc
+      - name: Native smoke tests (all features must remain native)
+        shell: bash
+        env:
+          SWMR_REQUIRE_ACCELERATED: "1"
+        run: |
+          cargo test --release --locked --all-features --test integration_test -- --color never --test-threads=1 | tee native.log
+          grep -F 'test portable_store_load ... ok' native.log
+      - name: Native stress on distinct allowed CPUs
+        if: runner.os != 'macOS'
+        shell: bash
+        env:
+          SWMR_REQUIRE_ACCELERATED: "1"
+          SWMR_STRESS: "1"
+        run: |
+          cargo test --release --locked --test integration_test store_load -- --color never --show-output --test-threads=1 | tee stress.log
+          grep -F 'test native_accelerated_store_load_and_ping_pong ... ok' stress.log
+          grep -F 'test portable_store_load ... ok' stress.log
+      - name: Normal dependency feature unification
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/check-feature-unification.sh
 
-    # Use stable toolchain
-    # 使用 stable 工具链
-    - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: Build
-      run: cargo build --verbose
-
-    - name: Run unit tests
-      run: cargo test --lib --verbose
-
-    - name: Run integration tests
-      env:
-        SWMR_REQUIRE_ACCELERATED: "1"
-      run: cargo test --test integration_test --verbose --release
-
-  # 2. Loom Concurrency Model Check (Run on Linux)
-  # 2. Loom 并发模型检查 (运行在 Linux 上即可)
   loom:
-    name: Loom Model Check
+    name: Portable model check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
-
-    - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
-
-    # Loom tests are usually slow, so running with --release is recommended.
-    # Specify --features loom to enable the loom feature.
-    # Specify --test loom_test to run only loom-related integration tests.
-    #
-    # Loom 测试通常较慢，建议使用 --release 运行
-    # 指定 --features loom 开启 loom 特性
-    # 指定 --test loom_test 只运行 loom 相关的集成测试
-    - name: Run Loom tests
-      run: cargo test --release --features loom --test loom_test --verbose
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exercise modeled fences (not OS acceleration)
+        shell: bash
+        env:
+          RUSTFLAGS: --cfg swmr_loom
+          RUSTDOCFLAGS: --cfg swmr_loom
+        run: |
+          cargo test --release --locked --features loom --test loom_test -- --color never --show-output --test-threads=1 | tee model.log
+          grep -F 'test store_load_cannot_both_miss ... ok' model.log
+          grep -F 'test acceleration_is_unavailable_with_loom ... ok' model.log
 
   # Real Linux Kernel 4.9 Test (via QEMU/Alpine)
   # 真实 Linux 4.9 内核测试 (通过 QEMU/Alpine)
   qemu-kernel-4-9:
-    name: Test on Kernel 4.9 (Alpine 3.7)
+    name: Linux 4.9.161 single-vCPU compatibility (Alpine 3.7.3)
+    timeout-minutes: 25
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Install Dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y qemu-system-x86 musl-tools
+    - uses: actions/checkout@v7
+
+    - name: Set up Nix
+      uses: cachix/install-nix-action@v31
+      with:
+        extra_nix_config: |
+          experimental-features = nix-command flakes
 
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: x86_64-unknown-linux-musl
 
-    - name: Build Tests (Musl)
-      id: musl-tests
-      shell: bash
-      run: |
-        cargo test --locked --target x86_64-unknown-linux-musl --no-run \
-          --lib --test integration_test --message-format=json-render-diagnostics > "$RUNNER_TEMP/musl-artifacts.jsonl"
-
-        artifact_path() {
-          jq -ers --arg name "$1" '
-            [.[] | select(
-              .reason == "compiler-artifact" and .profile.test
-              and .target.name == $name and .executable != null
-            ) | .executable]
-            | if length == 1 then .[0]
-              else error("expected one test executable for " + $name)
-              end
-          ' "$RUNNER_TEMP/musl-artifacts.jsonl"
-        }
-
-        unit_bin=$(artifact_path swmr_barrier)
-        integration_bin=$(artifact_path integration_test)
-        test -x "$unit_bin"
-        test -x "$integration_bin"
-        printf 'unit=%s\nintegration=%s\n' "$unit_bin" "$integration_bin" >> "$GITHUB_OUTPUT"
-
-    - name: Run Unit Tests in QEMU
-      env:
-        UNIT_TEST_BIN: ${{ steps.musl-tests.outputs.unit }}
-      run: bash scripts/qemu-test.sh "$UNIT_TEST_BIN"
-
-    - name: Run Integration Tests in QEMU
-      env:
-        INTEGRATION_TEST_BIN: ${{ steps.musl-tests.outputs.integration }}
-        SWMR_REQUIRE_ACCELERATED: "1"
-      run: bash scripts/qemu-test.sh "$INTEGRATION_TEST_BIN"
+    - name: Build and run tests in Linux 4.9 QEMU guest
+      run: nix develop .#qemu-kernel-4-9 --command bash scripts/qemu-kernel-4-9-ci.sh

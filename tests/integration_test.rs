@@ -1,318 +1,325 @@
-//! Integration tests for validating real-world barrier effectiveness.
-//!
-//! These tests run on actual hardware (not Loom simulation) to verify
-//! that heavy_barrier + light_barrier provide correct synchronization
-//! across different platforms (Linux, Windows, macOS).
-
-#![cfg(not(feature = "loom"))]
+//! Native smoke tests by default. SWMR_STRESS=1 also pins the store/load
+//! workers to distinct allowed CPUs on Linux and Windows and runs more rounds.
+#![cfg(not(swmr_loom))]
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-use std::env::var;
+#[path = "../support/cpus.rs"]
+mod cpus;
+
 use std::{
+    env::var,
     hint::spin_loop,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Barrier,
+        atomic::{
+            AtomicBool, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
+        },
     },
     thread,
+    time::{Duration, Instant},
 };
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-use swmr_barrier::BarrierError;
-use swmr_barrier::{Accelerated, Backend, Portable};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use swmr_barrier::InitPolicy;
+use swmr_barrier::{Accelerated, Backend, BarrierError, Portable};
 
-/// Number of iterations for stress tests.
-/// Higher values increase the chance of catching race conditions.
-const ITERATIONS: usize = 100_000;
+const DEADLINE: Duration = Duration::from_secs(120);
 
-/// Number of reader threads for multi-reader tests.
-const NUM_READERS: usize = 4;
+fn stress() -> bool {
+    var("SWMR_STRESS").as_deref() == Ok("1")
+}
 
-/// Basic test: Verify ordering between heavy_barrier (writer) and light_barrier (reader).
-///
-/// Pattern:
-/// - Writer: store X -> heavy_barrier -> store Y
-/// - Reader: load Y -> light_barrier -> load X
-///
-/// Invariant: If reader sees Y=1, it must also see X=1.
-#[test]
-fn test_basic_ordering() {
-    for _ in 0..ITERATIONS {
-        let x = Arc::new(AtomicUsize::new(0));
-        let y = Arc::new(AtomicUsize::new(0));
+// A one-way publication test, not a seqlock: the version isn't rechecked.
+// Monotone generations replace per-round thread creation and shared resets.
+fn publication(readers: usize, three_words: bool) {
+    let (data, middle, version) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
+    let start = Barrier::new(readers + 1);
+    let rounds = if stress() { 100_000 } else { 2_000 };
 
-        let x_writer = x.clone();
-        let y_writer = y.clone();
-
-        let writer = thread::spawn(move || {
-            x_writer.store(1, Ordering::Relaxed);
+    thread::scope(|scope| {
+        for _ in 0..readers {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..rounds {
+                    let published = version.load(Relaxed);
+                    Portable.light();
+                    let required = if three_words {
+                        let value = middle.load(Relaxed);
+                        Portable.light();
+                        assert!(value >= published);
+                        value
+                    } else {
+                        published
+                    };
+                    assert!(data.load(Relaxed) >= required);
+                }
+            });
+        }
+        start.wait();
+        for generation in 1..=rounds {
+            data.store(generation, Relaxed);
             Portable.try_heavy().unwrap();
-            y_writer.store(1, Ordering::Relaxed);
-        });
+            if three_words {
+                middle.store(generation, Relaxed);
+                Portable.try_heavy().unwrap();
+            }
+            version.store(generation, Relaxed);
+        }
+    });
+}
 
-        let x_reader = x.clone();
-        let y_reader = y.clone();
+#[test]
+fn one_way_publication() {
+    publication(1, false);
+    publication(4, false);
+}
 
-        let reader = thread::spawn(move || {
-            let r_y = y_reader.load(Ordering::Relaxed);
-            Portable.light();
-            let r_x = x_reader.load(Ordering::Relaxed);
+#[test]
+fn multi_variable_ordering() {
+    publication(1, true);
+}
 
-            // If we see the second store (Y=1), we must see the first store (X=1)
-            if r_y == 1 {
-                assert_eq!(r_x, 1, "Barrier violation: saw Y=1 but X=0");
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    Heavy {
+        worker: usize,
+        round: usize,
+        error: BarrierError,
+    },
+    Timeout {
+        worker: usize,
+        round: usize,
+    },
+    Cancelled,
+}
+
+struct Run {
+    cancelled: AtomicBool,
+    deadline: Instant,
+}
+
+impl Run {
+    // Poll only outside the measured store/barrier/load interval.
+    fn wait(&self, worker: usize, round: usize, ready: impl Fn() -> bool) -> Result<(), Failure> {
+        loop {
+            for _ in 0..64 {
+                if ready() {
+                    return Ok(());
+                }
+                spin_loop();
+            }
+            if self.cancelled.load(Relaxed) {
+                return Err(Failure::Cancelled);
+            }
+            if Instant::now() >= self.deadline {
+                return Err(Failure::Timeout { worker, round });
+            }
+            thread::yield_now(); // Make progress on a single-vCPU guest too.
+        }
+    }
+}
+
+// A failed or panicking worker must wake its peer. Join both before surfacing
+// the original cause; cancellation must never mask it.
+fn pair<T: Send>(
+    timeout: Duration,
+    work: impl Fn(usize, &Run) -> Result<T, Failure> + Sync,
+) -> Result<[T; 2], Failure> {
+    let run = Run {
+        cancelled: AtomicBool::new(false),
+        deadline: Instant::now() + timeout,
+    };
+    let worker = |side| {
+        let result = catch_unwind(AssertUnwindSafe(|| work(side, &run)));
+        if !matches!(result, Ok(Ok(_))) {
+            run.cancelled.store(true, Relaxed);
+        }
+        result.unwrap_or_else(|payload| resume_unwind(payload))
+    };
+    let [a, b] = thread::scope(|scope| {
+        let handles = [0, 1].map(|side| scope.spawn(move || worker(side)));
+        handles.map(|handle| handle.join())
+    });
+    let [a, b] = [a, b].map(|result| result.unwrap_or_else(|payload| resume_unwind(payload)));
+    match (a, b) {
+        (Ok(left), Ok(right)) => Ok([left, right]),
+        (Err(Failure::Cancelled), Err(cause))
+        | (Err(Failure::Timeout { .. }), Err(cause @ Failure::Heavy { .. }))
+        | (Err(cause), _)
+        | (_, Err(cause)) => Err(cause),
+    }
+}
+
+#[derive(Default)]
+#[repr(align(64))]
+struct Flag(AtomicUsize);
+
+fn store_load<B: Backend>(backend: B) {
+    let rounds = if stress() { 20_000 } else { 64 };
+    // A fresh cache-line-separated pair per round. Only a start gate *before*
+    // the two independent publications. No handshake until both loads finish.
+    let flags = Vec::<[Flag; 2]>::from_iter((0..rounds).map(|_| Default::default()));
+    let ready = AtomicUsize::new(0);
+    let [reader, writer] = pair(DEADLINE, |side, run| {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let cpu = stress().then(|| cpus::pin(side));
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let cpu = None::<usize>;
+        let mut observations = Vec::with_capacity(rounds);
+        for (round, words) in flags.iter().enumerate() {
+            ready.fetch_add(1, AcqRel);
+            run.wait(side, round, || ready.load(Acquire) >= 2 * (round + 1))?;
+
+            words[side].0.store(1, Release);
+            if side == 0 {
+                backend.light();
+            } else {
+                backend.try_heavy().map_err(|error| Failure::Heavy {
+                    worker: side,
+                    round,
+                    error,
+                })?;
+            }
+            observations.push(words[1 - side].0.load(Acquire));
+        }
+        Ok((cpu, observations))
+    })
+    .unwrap();
+    if reader.0.is_some() {
+        assert_ne!(reader.0, writer.0);
+    }
+    for (round, seen) in reader.1.into_iter().zip(writer.1).enumerate() {
+        assert_ne!(seen, (0, 0), "both missed the peer in round {round}");
+    }
+    println!(
+        "Store/load: {rounds} successful pairs, CPUs {:?}/{:?}",
+        reader.0, writer.0
+    );
+}
+
+#[test]
+fn portable_store_load() {
+    store_load(Portable);
+}
+
+fn ping_pong(
+    backend: &impl Backend,
+    rounds: usize,
+    timeout: Duration,
+    heavy: impl Fn(usize, usize) -> Result<(), BarrierError> + Sync,
+) -> Result<(), Failure> {
+    let (flag, data) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    pair(timeout, |worker, run| {
+        for round in 0..rounds {
+            let turn = round * 2 + worker;
+            run.wait(worker, round, || flag.load(Relaxed) == turn)?;
+            backend.light();
+            assert_eq!(data.load(Relaxed), turn, "worker {worker}, round {round}");
+            data.store(turn + 1, Relaxed);
+            heavy(worker, round).map_err(|error| Failure::Heavy {
+                worker,
+                round,
+                error,
+            })?;
+            flag.store(turn + 1, Relaxed);
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn portable_ping_pong() {
+    ping_pong(&Portable, 1000, DEADLINE, |_, _| Portable.try_heavy()).unwrap();
+}
+
+#[test]
+fn ping_pong_keeps_first_error_on_either_side() {
+    for side in [0, 1] {
+        let deadline = Duration::from_secs(5);
+        let start = Instant::now();
+        let error = BarrierError::HeavyBarrierFailed(12);
+        let result = ping_pong(&Portable, 32, deadline, |worker, round| {
+            if (worker, round) == (side, 3) {
+                Err(error)
+            } else {
+                Portable.try_heavy()
             }
         });
-
-        writer.join().unwrap();
-        reader.join().unwrap();
+        assert_eq!(
+            result,
+            Err(Failure::Heavy {
+                worker: side,
+                round: 3,
+                error
+            })
+        );
+        assert!(start.elapsed() < deadline);
     }
 }
 
-/// Multi-reader test: One writer with multiple concurrent readers.
-///
-/// This tests the Single-Writer Multi-Reader (SWMR) scenario.
 #[test]
-fn test_swmr_ordering() {
-    for _ in 0..(ITERATIONS / 10) {
-        let x = Arc::new(AtomicUsize::new(0));
-        let y = Arc::new(AtomicUsize::new(0));
-
-        let x_writer = x.clone();
-        let y_writer = y.clone();
-
-        let writer = thread::spawn(move || {
-            x_writer.store(1, Ordering::Relaxed);
-            Portable.try_heavy().unwrap();
-            y_writer.store(1, Ordering::Relaxed);
+fn ping_pong_keeps_panic_and_bounds_stalled_poll() {
+    let result = catch_unwind(|| {
+        let _ = ping_pong(&Portable, 32, Duration::from_secs(5), |side, round| {
+            if (side, round) == (1, 3) {
+                panic!("worker 1, round 3");
+            }
+            Portable.try_heavy()
         });
-
-        let readers: Vec<_> = (0..NUM_READERS)
-            .map(|_| {
-                let x_reader = x.clone();
-                let y_reader = y.clone();
-
-                thread::spawn(move || {
-                    let r_y = y_reader.load(Ordering::Relaxed);
-                    Portable.light();
-                    let r_x = x_reader.load(Ordering::Relaxed);
-
-                    if r_y == 1 {
-                        assert_eq!(r_x, 1, "SWMR barrier violation: saw Y=1 but X=0");
-                    }
-                })
-            })
-            .collect();
-
-        writer.join().unwrap();
-        for reader in readers {
-            reader.join().unwrap();
-        }
-    }
-}
-
-/// Seqlock-like pattern test: Version + Data consistency.
-///
-/// This simulates a common SWMR pattern where:
-/// - Writer: update data -> heavy_barrier -> increment version
-/// - Reader: read version -> light_barrier -> read data -> check version
-#[test]
-fn test_seqlock_pattern() {
-    let version = Arc::new(AtomicUsize::new(0));
-    let data = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicUsize::new(0));
-
-    let ver_writer = version.clone();
-    let data_writer = data.clone();
-    let stop_writer = stop.clone();
-
-    let writer = thread::spawn(move || {
-        for i in 1..=ITERATIONS {
-            // Update data first
-            data_writer.store(i, Ordering::Relaxed);
-            Portable.try_heavy().unwrap();
-            // Then publish version
-            ver_writer.store(i, Ordering::Relaxed);
-        }
-        stop_writer.store(1, Ordering::Relaxed);
     });
-
-    let readers: Vec<_> = (0..NUM_READERS)
-        .map(|_| {
-            let ver_reader = version.clone();
-            let data_reader = data.clone();
-            let stop_reader = stop.clone();
-
-            thread::spawn(move || {
-                let mut reads = 0u64;
-                loop {
-                    let v1 = ver_reader.load(Ordering::Relaxed);
-                    Portable.light();
-                    let d = data_reader.load(Ordering::Relaxed);
-
-                    // If we see version V, data must be >= V
-                    // (data is stored before version is incremented)
-                    if v1 > 0 {
-                        assert!(
-                            d >= v1,
-                            "Seqlock violation: version={} but data={} (data < version)",
-                            v1,
-                            d
-                        );
-                    }
-
-                    reads += 1;
-
-                    if stop_reader.load(Ordering::Relaxed) == 1 {
-                        break;
-                    }
-                }
-                reads
-            })
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"worker 1, round 3")
+    );
+    let run = Run {
+        cancelled: AtomicBool::new(false),
+        deadline: Instant::now(),
+    };
+    assert_eq!(
+        run.wait(1, 2, || false),
+        Err(Failure::Timeout {
+            worker: 1,
+            round: 2
         })
-        .collect();
-
-    writer.join().unwrap();
-
-    let total_reads: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
-    println!("Seqlock test completed with {} total reads", total_reads);
-}
-
-/// Multi-variable ordering test: Verify ordering across multiple variables.
-///
-/// Writer stores a, b, c in order with heavy_barrier after each.
-/// Reader reads in reverse order with light_barrier between reads.
-#[test]
-fn test_multi_variable_ordering() {
-    for _ in 0..(ITERATIONS / 10) {
-        let a = Arc::new(AtomicUsize::new(0));
-        let b = Arc::new(AtomicUsize::new(0));
-        let c = Arc::new(AtomicUsize::new(0));
-
-        let (a_w, b_w, c_w) = (a.clone(), b.clone(), c.clone());
-
-        let writer = thread::spawn(move || {
-            a_w.store(1, Ordering::Relaxed);
-            Portable.try_heavy().unwrap();
-            b_w.store(1, Ordering::Relaxed);
-            Portable.try_heavy().unwrap();
-            c_w.store(1, Ordering::Relaxed);
-        });
-
-        let (a_r, b_r, c_r) = (a.clone(), b.clone(), c.clone());
-
-        let reader = thread::spawn(move || {
-            let r_c = c_r.load(Ordering::Relaxed);
-            Portable.light();
-            let r_b = b_r.load(Ordering::Relaxed);
-            Portable.light();
-            let r_a = a_r.load(Ordering::Relaxed);
-
-            // If we see C=1, we must see B=1 and A=1
-            if r_c == 1 {
-                assert_eq!(r_b, 1, "Multi-var violation: saw C=1 but B=0");
-                assert_eq!(r_a, 1, "Multi-var violation: saw C=1 but A=0");
-            }
-            // If we see B=1, we must see A=1
-            if r_b == 1 {
-                assert_eq!(r_a, 1, "Multi-var violation: saw B=1 but A=0");
-            }
-        });
-
-        writer.join().unwrap();
-        reader.join().unwrap();
-    }
-}
-
-/// Ping-pong test: Alternating reads and writes between threads.
-///
-/// This tests bidirectional synchronization where both sides use barriers.
-#[test]
-fn test_ping_pong() {
-    ping_pong(Portable);
-}
-
-fn ping_pong<B: Backend + Copy + 'static>(backend: B) {
-    let flag = Arc::new(AtomicUsize::new(0));
-    let data = Arc::new(AtomicUsize::new(0));
-
-    let flag_a = flag.clone();
-    let data_a = data.clone();
-
-    let flag_b = flag.clone();
-    let data_b = data.clone();
-
-    const ROUNDS: usize = 10_000;
-
-    let thread_a = thread::spawn(move || {
-        for i in 0..ROUNDS {
-            // Wait for our turn (flag == 2*i)
-            loop {
-                let f = flag_a.load(Ordering::Relaxed);
-                backend.light();
-                if f == 2 * i {
-                    break;
-                }
-                spin_loop();
-            }
-
-            // Write data and signal
-            data_a.store(2 * i + 1, Ordering::Relaxed);
-            backend.try_heavy().unwrap();
-            flag_a.store(2 * i + 1, Ordering::Relaxed);
-        }
-    });
-
-    let thread_b = thread::spawn(move || {
-        for i in 0..ROUNDS {
-            // Wait for our turn (flag == 2*i + 1)
-            loop {
-                let f = flag_b.load(Ordering::Relaxed);
-                backend.light();
-                if f == 2 * i + 1 {
-                    break;
-                }
-                spin_loop();
-            }
-
-            // Verify data is correct
-            let d = data_b.load(Ordering::Relaxed);
-            assert_eq!(
-                d,
-                2 * i + 1,
-                "Ping-pong violation at round {}: expected data={}, got {}",
-                i,
-                2 * i + 1,
-                d
-            );
-
-            // Write our data and signal
-            data_b.store(2 * i + 2, Ordering::Relaxed);
-            backend.try_heavy().unwrap();
-            flag_b.store(2 * i + 2, Ordering::Relaxed);
-        }
-    });
-
-    thread_a.join().unwrap();
-    thread_b.join().unwrap();
+    );
 }
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn test_native_accelerated_ping_pong() {
-    let backend = match Accelerated::try_init() {
+fn native_accelerated_store_load_and_ping_pong() {
+    let probe = Accelerated::probe(InitPolicy::AllowGlobal);
+    let backend = match probe.result {
         Ok(backend) => backend,
-        Err(error) if var("SWMR_REQUIRE_ACCELERATED").as_deref() != Ok("1") => {
-            eprintln!("Skipping OS-accelerated ping-pong: {error}");
+        Err(error) if var("SWMR_REQUIRE_ACCELERATED").as_deref() != Ok("1") && !stress() => {
+            eprintln!("Skipping OS acceleration: {error}");
             return;
         }
-        Err(error) => panic!("OS acceleration required: {error}"),
+        Err(_) => panic!("OS acceleration required: {probe:?}"),
     };
-    ping_pong(backend);
+    println!(
+        "Accelerated {:?}; prior failure: {:?}",
+        backend.kind(),
+        probe.private_failure
+    );
+    store_load(backend);
+    ping_pong(
+        &backend,
+        if stress() { 10_000 } else { 32 },
+        DEADLINE,
+        |_, _| backend.try_heavy(),
+    )
+    .unwrap();
 }
 
 #[test]
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn test_unsupported_platform() {
+fn unsupported_platform() {
     assert!(matches!(
         Accelerated::try_init(),
         Err(BarrierError::Unsupported)

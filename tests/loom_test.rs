@@ -1,54 +1,62 @@
-#![cfg(feature = "loom")]
+#![cfg(swmr_loom)]
 
 use loom::{
     model,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{
+            AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+    },
     thread,
 };
-use std::sync::Arc;
+use std::sync::{Arc as CounterRef, atomic::AtomicUsize as Counter};
 use swmr_barrier::{Accelerated, Backend, BarrierError, Portable};
 
 #[test]
-fn test_heavy_light_barrier_ordering() {
+fn message_passing() {
     model(|| {
-        let x = Arc::new(AtomicUsize::new(0));
-        let y = Arc::new(AtomicUsize::new(0));
-
-        let x1 = x.clone();
-        let y1 = y.clone();
-
-        // Thread 1 (Writer): Store X -> Heavy Barrier -> Store Y
-        // This represents the "Cold Path" which pays the heavy cost.
-        thread::spawn(move || {
-            x1.store(1, Ordering::Relaxed);
+        let pair = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let sender = pair.clone();
+        let writer = thread::spawn(move || {
+            sender.0.store(1, Relaxed);
             Portable.try_heavy().unwrap();
-            y1.store(1, Ordering::Relaxed);
+            sender.1.store(1, Relaxed);
         });
 
-        let x2 = x.clone();
-        let y2 = y.clone();
-
-        // Thread 2 (Reader): Load Y -> Light Barrier -> Load X
-        // This represents the "Hot Path" which is optimized.
-        thread::spawn(move || {
-            let r1 = y2.load(Ordering::Relaxed);
-
-            // If light_barrier() works correctly, it ensures that if we see Y=1,
-            // we must also see X=1.
-            Portable.light();
-
-            let r2 = x2.load(Ordering::Relaxed);
-
-            // Invariant: If we observed the effect of the second store (Y=1),
-            // we must also observe the effect of the first store (X=1).
-            if r1 == 1 {
-                assert_eq!(
-                    r2, 1,
-                    "Violation: saw Y=1 but X=0 (Reader observed reordering!)"
-                );
-            }
-        });
+        let published = pair.1.load(Relaxed);
+        Portable.light();
+        let data = pair.0.load(Relaxed);
+        assert!(published == 0 || data == 1);
+        writer.join().unwrap();
     });
+}
+
+#[test]
+fn store_load_cannot_both_miss() {
+    // Count completed executions only, never feed the counter into the model.
+    let executions = CounterRef::new(Counter::new(0));
+    let completed = executions.clone();
+    model(move || {
+        let pair = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let writer_pair = pair.clone();
+        let writer = thread::spawn(move || {
+            writer_pair.0.store(1, Release);
+            Portable.try_heavy().unwrap();
+            writer_pair.1.load(Acquire)
+        });
+
+        pair.1.store(1, Release);
+        Portable.light();
+        let saw_writer = pair.0.load(Acquire);
+        let saw_reader = writer.join().unwrap();
+        assert_ne!((saw_reader, saw_writer), (0, 0));
+        completed.fetch_add(1, Relaxed);
+    });
+    let runs = executions.load(Relaxed);
+    assert!(runs > 1, "Loom explored only {runs} execution(s)");
+    println!("Portable store/load: {runs} completed model executions");
 }
 
 #[test]
