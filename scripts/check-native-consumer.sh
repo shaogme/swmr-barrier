@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# A transitive normal dependency still requests the legacy Cargo feature.
-# Neither edge may require a Loom runtime outside a model build.
+# Exercise direct and transitive dependency edges without a Loom runtime.
+# A native consumer must resolve and use the same backend through both.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
@@ -24,7 +24,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-swmr-barrier = { path = "$root", features = ["loom"] }
+swmr-barrier = { path = "$root" }
 EOF
 cat > "$tmp/helper/src/lib.rs" <<'RS'
 use swmr_barrier::{Backend, Portable};

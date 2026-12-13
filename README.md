@@ -1,6 +1,6 @@
 # swmr-barrier
 
-Explicit heavy/light memory barriers for single-writer, multi-reader protocols. Native builds are `no_std`, including `--all-features`. Only an explicit `--cfg swmr_loom` build substitutes modeled fences. [简体中文](https://github.com/shaogme/swmr-barrier/blob/main/README_CN.md)
+Explicit heavy/light memory barriers for single-writer, multi-reader protocols. Native builds are `no_std`. Only an explicit `--cfg swmr_loom` build substitutes modeled fences. [简体中文](https://github.com/shaogme/swmr-barrier/blob/main/README_CN.md)
 
 ## Choose a backend before starting readers
 
@@ -82,13 +82,13 @@ References: [Linux membarrier](https://docs.kernel.org/scheduler/membarrier.html
 ## Native and model tests
 
 ```sh
-cargo test --locked --all-features
+cargo test --locked
 # Linux and Windows native stress (requires at least two allowed logical CPUs).
 SWMR_STRESS=1 SWMR_REQUIRE_ACCELERATED=1 cargo test --locked --release --test integration_test store_load -- --show-output --test-threads=1
 # Use a separate model build for all participating crates.
-RUSTFLAGS="--cfg swmr_loom" RUSTDOCFLAGS="--cfg swmr_loom" cargo test --release --locked --features loom --test loom_test -- --show-output
+RUSTFLAGS="--cfg swmr_loom" RUSTDOCFLAGS="--cfg swmr_loom" cargo test --release --locked --test loom_test -- --show-output
 ```
 
-The Cargo feature `loom` is retained for compatibility **but no longer selects modeled fences**. Pass the cfg to the entire Rust dependency graph, including when running older `swmr-cell`/`smr-swap` tests that also require their own `--features loom`. Never combine Loom atomics with unmodeled barriers. Loom checks the portable protocol only. Native stress checks CPU placement and reports the actual OS backend and completed pairs. The Linux 4.9.161 QEMU job is a separate single-vCPU compatibility check, not multicore evidence.
+Since 0.2.2, this crate no longer exposes a Cargo `loom` feature. Remove any `swmr-barrier/loom` forwarding before upgrading. If an older dependency still requests that feature, update it or stay on 0.2.1 until it is updated. Pass `--cfg swmr_loom` to the entire Rust dependency graph. When testing a downstream crate that has its own `loom` feature (such as `swmr-cell` or `smr-swap`), keep enabling that crate’s feature as required. Never combine Loom atomics with unmodeled barriers. Loom checks the portable protocol only. Native stress checks CPU placement and reports the actual OS backend and completed pairs. The Linux 4.9.161 QEMU job is a separate single-vCPU compatibility check, not multicore evidence.
 
 `cargo run --release --locked --example barrier_latency` reports the first initialization, then p50/p99 of repeated probes and steady heavy calls with a peer pinned to a second allowed logical CPU. It defaults to process-only scope; pass `-- --allow-global` to permit potentially expensive global trials. These wall times include timer and scheduling costs, not a throughput guarantee.
