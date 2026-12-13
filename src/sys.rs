@@ -1,261 +1,229 @@
-use cfg_if::cfg_if;
+use crate::BarrierError;
+#[cfg(not(feature = "loom"))]
+use core::sync::atomic::{Ordering::SeqCst, fence};
+#[cfg(feature = "loom")]
+use loom::sync::atomic::{Ordering::SeqCst, fence};
 
-// ============================================================================
-// 1. Loom Simulation Implementation
-// 1. Loom 模拟实现
-// ============================================================================
-cfg_if! {
-    if #[cfg(feature = "loom")] {
-        #[inline]
-        pub(crate) fn heavy_barrier_impl() {
-            // Loom cannot simulate "IPI Interrupts" or "Cache Coherency".
-            // We can only establish a Happens-Before relationship using standard Atomic Fences.
-            //
-            // Loom 无法模拟 "IPI 中断" 或 "Cache Coherency"，
-            // 只能通过标准的 Atomic Fence 建立 Happens-Before 关系。
-            loom::sync::atomic::fence(loom::sync::atomic::Ordering::SeqCst);
-        }
+#[inline]
+pub(crate) fn full_fence() {
+    fence(SeqCst);
+}
 
-        #[inline]
-        pub(crate) fn light_barrier_impl() {
-            // Note: In Loom, if Heavy uses a fence, Light must also use a fence.
-            // If we only use compiler_fence here, Loom will not see a synchronization relationship between the two threads.
-            //
-            // 注意：在 Loom 中，如果 Heavy 用了 fence，Light 必须也用 fence。
-            // 如果这里只用 compiler_fence，Loom 会认为两条线程没有同步关系。
-            loom::sync::atomic::fence(loom::sync::atomic::Ordering::SeqCst);
-        }
+#[cfg(all(not(feature = "loom"), target_os = "linux"))]
+mod os {
+    use super::BarrierError;
+    use libc::{__errno_location, SYS_membarrier, c_int, c_long, syscall};
 
-        #[inline]
-        pub(crate) fn is_accelerated_impl() -> bool {
-            false
-        }
-    }
+    const QUERY: c_int = 0;
+    // MEMBARRIER_CMD_GLOBAL was originally named MEMBARRIER_CMD_SHARED.
+    const GLOBAL: c_int = 1;
+    const PRIVATE_EXPEDITED: c_int = 8;
+    const REGISTER_PRIVATE_EXPEDITED: c_int = 16;
 
-// ============================================================================
-// 2. Linux Real Implementation (Direct libc)
-// 2. Linux 真实实现 (直接使用 libc)
-// ============================================================================
-    else if #[cfg(target_os = "linux")] {
-        use core::sync::atomic::{fence, compiler_fence, Ordering};
-        use libc::{syscall, c_int, c_long};
-
-        // --------------------------------------------------------------------
-        // Constants definition (from linux/membarrier.h)
-        // 手动定义常量，防止某些 libc 版本缺失
-        // --------------------------------------------------------------------
-        // System call number should be provided by libc, but commands are constants.
-        // 系统调用号通常由 libc 提供，但命令常量是固定的。
-        const SYS_MEMBARRIER: c_long = libc::SYS_membarrier;
-
-        const MEMBARRIER_CMD_QUERY: c_int = 0;
-        const MEMBARRIER_CMD_SHARED: c_int = 1;
-        const MEMBARRIER_CMD_PRIVATE_EXPEDITED: c_int = 8;
-        const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: c_int = 16;
-
-        // --------------------------------------------------------------------
-        // State Management
-        // --------------------------------------------------------------------
-        // Store the membarrier command to use (0 = disabled/fallback, 1 = SHARED, 8 = PRIVATE_EXPEDITED)
-        // 存储要使用的 membarrier 命令 (0 = 禁用/回退, 1 = SHARED, 8 = PRIVATE_EXPEDITED)
-        static mut MEMBARRIER_CMD: c_int = 0;
-
-        // --------------------------------------------------------------------
-        // Initialization (runs before main)
-        // 初始化 (在 main 之前运行)
-        // --------------------------------------------------------------------
-        #[used]
-        #[unsafe(link_section = ".init_array")]
-        static __INIT: extern "C" fn() = linux_auto_init;
-
-        extern "C" fn linux_auto_init() {
-            unsafe {
-                // Step 1: Check kernel support (Query)
-                // 第一步：检查内核支持 (查询)
-                let supported_mask = syscall(SYS_MEMBARRIER, MEMBARRIER_CMD_QUERY, 0, 0);
-                if supported_mask < 0 {
-                    return;
-                }
-
-                // Strategy 1: PRIVATE_EXPEDITED (Linux 4.14+)
-                // Best performance, requires registration.
-                // 策略 1: PRIVATE_EXPEDITED (Linux 4.14+)
-                // 性能最佳，需要注册。
-                if (supported_mask as c_int & MEMBARRIER_CMD_PRIVATE_EXPEDITED) != 0 {
-                    let res = syscall(SYS_MEMBARRIER, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);
-                    if res == 0 {
-                        MEMBARRIER_CMD = MEMBARRIER_CMD_PRIVATE_EXPEDITED;
-                        return;
-                    }
-                }
-
-                // Strategy 2: SHARED (Linux 4.3+)
-                // Fallback for older kernels. Slower than PRIVATE_EXPEDITED but still asymmetric (good for readers).
-                // 策略 2: SHARED (Linux 4.3+)
-                // 旧内核的回退方案。比 PRIVATE_EXPEDITED 慢，但在读侧依然是非对称的（对读者友好）。
-                if (supported_mask as c_int & MEMBARRIER_CMD_SHARED) != 0 {
-                    MEMBARRIER_CMD = MEMBARRIER_CMD_SHARED;
-                    return;
-                }
-            }
-        }
-
-        // --------------------------------------------------------------------
-        // Barrier Implementations
-        // --------------------------------------------------------------------
-
-        #[inline]
-        pub(crate) fn heavy_barrier_impl() {
-            let cmd = unsafe { MEMBARRIER_CMD };
-
-            // Check if we are in accelerated mode
-            // 检查是否处于加速模式
-            if cmd != 0 {
-                unsafe {
-                    // Trigger the IPI barrier (PRIVATE_EXPEDITED or SHARED)
-                    // 触发 IPI 屏障 (PRIVATE_EXPEDITED 或 SHARED)
-                    let ret = syscall(SYS_MEMBARRIER, cmd, 0, 0);
-
-                    // Safety net
-                    // 安全网
-                    if ret != 0 {
-                        fence(Ordering::SeqCst);
-                    }
-                }
-                // Prevent compiler reordering locally
-                // 防止本地编译器重排
-                compiler_fence(Ordering::SeqCst);
-            } else {
-                // Fallback: Standard heavy fence
-                // 回退：标准全屏障
-                fence(Ordering::SeqCst);
-            }
-        }
-
-        #[inline]
-        pub(crate) fn light_barrier_impl() {
-            // CRITICAL: Match the heavy_barrier strategy.
-            // 关键：必须与 heavy_barrier 策略匹配。
-            if unsafe { MEMBARRIER_CMD } != 0 {
-                compiler_fence(Ordering::SeqCst);
-            } else {
-                fence(Ordering::SeqCst);
-            }
-        }
-
-        /// Returns whether OS-accelerated barriers (membarrier) are in use.
-        /// 返回是否正在使用 OS 加速屏障（membarrier）。
-        #[inline]
-        pub(crate) fn is_accelerated_impl() -> bool {
-            unsafe { MEMBARRIER_CMD != 0 }
+    fn call(command: c_int) -> Result<c_long, i32> {
+        // SAFETY: the syscall takes three integer arguments and no pointers.
+        let rc = unsafe { syscall(SYS_membarrier, command, 0 as c_int, 0 as c_int) };
+        if rc == -1 {
+            // SAFETY: libc supplies a valid thread-local errno pointer.
+            Err(unsafe { *__errno_location() })
+        } else {
+            Ok(rc)
         }
     }
 
-// ============================================================================
-// 3. Windows Implementation
-// 3. Windows 实现
-// ============================================================================
-    else if #[cfg(target_os = "windows")] {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        use core::sync::atomic::{compiler_fence, fence, Ordering};
-        use core::ffi::c_void;
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Accelerated {
+        command: c_int,
+    }
 
-        // --------------------------------------------------------------------
-        // State Management
-        // --------------------------------------------------------------------
-        static mut IS_ACCELERATED: bool = false;
-        static mut MB_FN_PTR: *mut c_void = core::ptr::null_mut();
-
-        // Function signature for FlushProcessWriteBuffers
-        type FnFlushProcessWriteBuffers = unsafe extern "system" fn();
-
-        // --------------------------------------------------------------------
-        // Initialization (runs before main)
-        // 初始化 (在 main 之前运行)
-        // --------------------------------------------------------------------
-        // On Windows MSVC, .CRT$XCU is the section for C++ dynamic initializers.
-        // Rust uses this for its own pre-main code.
-        #[used]
-        #[unsafe(link_section = ".CRT$XCU")]
-        static __INIT: extern "C" fn() = windows_auto_init;
-
-        extern "C" fn windows_auto_init() {
-            unsafe {
-                // 1. Get readable handle to Kernel32.dll (already loaded)
-                let h_kernel32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-                if h_kernel32.is_null() {
-                    return;
-                }
-
-                // 2. Try to find FlushProcessWriteBuffers
-                // It is available on Vista / Server 2008 and later.
-                if let Some(func_ptr) = GetProcAddress(h_kernel32, b"FlushProcessWriteBuffers\0".as_ptr()) {
-                    // Store the function pointer
-                    // Transmute the FARPROC to *mut c_void for storage
-                    MB_FN_PTR = func_ptr as *mut c_void;
-
-                    // Enable acceleration
-                    IS_ACCELERATED = true;
-                }
-            }
+    impl Accelerated {
+        pub(crate) fn try_init() -> Result<Self, BarrierError> {
+            Self::select(call)
         }
 
-        #[inline]
-        pub(crate) fn heavy_barrier_impl() {
-            // Check if we have the accelerated function
-            if unsafe { IS_ACCELERATED } {
-                unsafe {
-                    let ptr = MB_FN_PTR;
-                    if !ptr.is_null() {
-                        let func: FnFlushProcessWriteBuffers = core::mem::transmute(ptr);
-                        func();
-                    }
+        fn select(
+            mut syscall: impl FnMut(c_int) -> Result<c_long, i32>,
+        ) -> Result<Self, BarrierError> {
+            let mask = syscall(QUERY).map_err(BarrierError::QueryFailed)? as c_int;
+            let mut error = BarrierError::Unsupported;
+
+            if mask & PRIVATE_EXPEDITED != 0 {
+                // Registration is process-wide and may be repeated. Also try
+                // the command itself: a sandbox may permit query/registration
+                // without permitting the barrier command.
+                match syscall(REGISTER_PRIVATE_EXPEDITED) {
+                    Ok(_) => match syscall(PRIVATE_EXPEDITED) {
+                        Ok(_) => {
+                            return Ok(Self {
+                                command: PRIVATE_EXPEDITED,
+                            });
+                        }
+                        Err(errno) => error = BarrierError::HeavyBarrierFailed(errno),
+                    },
+                    Err(errno) => error = BarrierError::RegistrationFailed(errno),
                 }
-                compiler_fence(Ordering::SeqCst);
-            } else {
-                // Fallback for XP / Server 2003 or if detection failed
-                fence(Ordering::SeqCst);
             }
+
+            if mask & GLOBAL != 0 {
+                syscall(GLOBAL).map_err(BarrierError::HeavyBarrierFailed)?;
+                return Ok(Self { command: GLOBAL });
+            }
+
+            Err(error)
         }
 
-        #[inline]
-        pub(crate) fn light_barrier_impl() {
-            if unsafe { IS_ACCELERATED } {
-                compiler_fence(Ordering::SeqCst);
-            } else {
-                fence(Ordering::SeqCst);
-            }
+        pub(crate) fn try_heavy(&self) -> Result<(), BarrierError> {
+            self.heavy_with(call)
         }
 
-        /// Returns whether OS-accelerated barriers are in use.
-        #[inline]
-        pub(crate) fn is_accelerated_impl() -> bool {
-            unsafe { IS_ACCELERATED }
+        fn heavy_with(
+            &self,
+            syscall: impl FnOnce(c_int) -> Result<c_long, i32>,
+        ) -> Result<(), BarrierError> {
+            syscall(self.command)
+                .map(|_| ())
+                .map_err(BarrierError::HeavyBarrierFailed)
         }
     }
 
-// ============================================================================
-// 4. Other Platforms / Fallback
-// 4. 其他平台 / Fallback
-// ============================================================================
-    else {
-        use core::sync::atomic::{fence, Ordering};
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            Accelerated, BarrierError, GLOBAL, PRIVATE_EXPEDITED, QUERY,
+            REGISTER_PRIVATE_EXPEDITED, c_int, c_long,
+        };
+        use libc::{ENOSYS, EPERM};
 
-        #[inline]
-        pub(crate) fn heavy_barrier_impl() {
-            fence(Ordering::SeqCst);
+        fn select(steps: &[(c_int, Result<c_long, i32>)]) -> Result<Accelerated, BarrierError> {
+            let mut steps = steps.iter();
+            let result = Accelerated::select(|command| {
+                let (expected, response) = steps.next().expect("unexpected syscall");
+                assert_eq!(command, *expected);
+                *response
+            });
+            assert!(steps.next().is_none());
+            result
         }
 
-        #[inline]
-        pub(crate) fn light_barrier_impl() {
-            // No OS acceleration, both Reader and Writer must use heavy barriers.
-            // 没有 OS 加速，读写两端都必须是重屏障
-            fence(Ordering::SeqCst);
+        #[test]
+        fn private_selected_and_execution_error_propagated() {
+            let backend = select(&[
+                (QUERY, Ok((PRIVATE_EXPEDITED | GLOBAL).into())),
+                (REGISTER_PRIVATE_EXPEDITED, Ok(0)),
+                (PRIVATE_EXPEDITED, Ok(0)),
+            ])
+            .unwrap();
+            assert_eq!(backend.command, PRIVATE_EXPEDITED);
+            assert_eq!(
+                backend.heavy_with(|command| {
+                    assert_eq!(command, PRIVATE_EXPEDITED);
+                    Err(EPERM)
+                }),
+                Err(BarrierError::HeavyBarrierFailed(EPERM))
+            );
         }
 
-        #[inline]
-        pub(crate) fn is_accelerated_impl() -> bool {
-            false
+        #[test]
+        fn global_only_and_private_denial_fall_back_during_init() {
+            for steps in [
+                &[(QUERY, Ok(GLOBAL.into())), (GLOBAL, Ok(0))][..],
+                &[
+                    (QUERY, Ok((PRIVATE_EXPEDITED | GLOBAL).into())),
+                    (REGISTER_PRIVATE_EXPEDITED, Err(EPERM)),
+                    (GLOBAL, Ok(0)),
+                ],
+                &[
+                    (QUERY, Ok((PRIVATE_EXPEDITED | GLOBAL).into())),
+                    (REGISTER_PRIVATE_EXPEDITED, Ok(0)),
+                    (PRIVATE_EXPEDITED, Err(EPERM)),
+                    (GLOBAL, Ok(0)),
+                ],
+            ] {
+                assert_eq!(select(steps).unwrap().command, GLOBAL);
+            }
+        }
+
+        #[test]
+        fn init_reports_no_backend_and_os_errors() {
+            assert_eq!(
+                select(&[(QUERY, Ok(0))]).unwrap_err(),
+                BarrierError::Unsupported
+            );
+            assert_eq!(
+                select(&[(QUERY, Err(ENOSYS))]).unwrap_err(),
+                BarrierError::QueryFailed(ENOSYS)
+            );
+            assert_eq!(
+                select(&[
+                    (QUERY, Ok(PRIVATE_EXPEDITED.into())),
+                    (REGISTER_PRIVATE_EXPEDITED, Err(EPERM)),
+                ])
+                .unwrap_err(),
+                BarrierError::RegistrationFailed(EPERM)
+            );
+            assert_eq!(
+                select(&[(QUERY, Ok(GLOBAL.into())), (GLOBAL, Err(EPERM))]).unwrap_err(),
+                BarrierError::HeavyBarrierFailed(EPERM)
+            );
         }
     }
 }
+
+#[cfg(all(not(feature = "loom"), target_os = "windows"))]
+mod os {
+    use super::BarrierError;
+    use core::mem::transmute;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    type Flush = unsafe extern "system" fn();
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Accelerated {
+        flush: Flush,
+    }
+
+    impl Accelerated {
+        pub(crate) fn try_init() -> Result<Self, BarrierError> {
+            // SAFETY: kernel32 is loaded for the lifetime of the process. Both
+            // names are NUL-terminated and the export is resolved by exact name.
+            let export = unsafe {
+                let kernel32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+                if kernel32.is_null() {
+                    return Err(BarrierError::Unsupported);
+                }
+                GetProcAddress(kernel32, c"FlushProcessWriteBuffers".as_ptr().cast())
+            }
+            .ok_or(BarrierError::Unsupported)?;
+            // SAFETY: FlushProcessWriteBuffers has the system ABI, no parameters,
+            // and a void return value. GetProcAddress erases that signature.
+            let flush = unsafe { transmute::<unsafe extern "system" fn() -> isize, Flush>(export) };
+            Ok(Self { flush })
+        }
+
+        pub(crate) fn try_heavy(&self) -> Result<(), BarrierError> {
+            // SAFETY: initialized from the kernel32 export; its API returns void.
+            unsafe { (self.flush)() };
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(feature = "loom", not(any(target_os = "linux", target_os = "windows"))))]
+mod os {
+    use super::BarrierError;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Accelerated {}
+
+    impl Accelerated {
+        pub(crate) fn try_init() -> Result<Self, BarrierError> {
+            Err(BarrierError::Unsupported)
+        }
+
+        pub(crate) fn try_heavy(&self) -> Result<(), BarrierError> {
+            match *self {}
+        }
+    }
+}
+
+pub(crate) use os::Accelerated;
