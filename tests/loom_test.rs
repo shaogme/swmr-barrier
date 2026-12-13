@@ -1,16 +1,16 @@
-#[cfg(feature = "loom")]
-use loom::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(feature = "loom")]
-use loom::thread;
-#[cfg(feature = "loom")]
+#![cfg(feature = "loom")]
+
+use loom::{
+    model,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
 use std::sync::Arc;
-#[cfg(feature = "loom")]
-use swmr_barrier::{heavy_barrier, light_barrier};
+use swmr_barrier::{Accelerated, Backend, BarrierError, Portable};
 
 #[test]
-#[cfg(feature = "loom")]
 fn test_heavy_light_barrier_ordering() {
-    loom::model(|| {
+    model(|| {
         let x = Arc::new(AtomicUsize::new(0));
         let y = Arc::new(AtomicUsize::new(0));
 
@@ -21,7 +21,7 @@ fn test_heavy_light_barrier_ordering() {
         // This represents the "Cold Path" which pays the heavy cost.
         thread::spawn(move || {
             x1.store(1, Ordering::Relaxed);
-            heavy_barrier();
+            Portable.try_heavy().unwrap();
             y1.store(1, Ordering::Relaxed);
         });
 
@@ -32,18 +32,29 @@ fn test_heavy_light_barrier_ordering() {
         // This represents the "Hot Path" which is optimized.
         thread::spawn(move || {
             let r1 = y2.load(Ordering::Relaxed);
-            
+
             // If light_barrier() works correctly, it ensures that if we see Y=1,
             // we must also see X=1.
-            light_barrier();
-            
+            Portable.light();
+
             let r2 = x2.load(Ordering::Relaxed);
 
             // Invariant: If we observed the effect of the second store (Y=1),
             // we must also observe the effect of the first store (X=1).
             if r1 == 1 {
-                assert_eq!(r2, 1, "Violation: saw Y=1 but X=0 (Reader observed reordering!)");
+                assert_eq!(
+                    r2, 1,
+                    "Violation: saw Y=1 but X=0 (Reader observed reordering!)"
+                );
             }
         });
     });
+}
+
+#[test]
+fn acceleration_is_unavailable_with_loom() {
+    assert!(matches!(
+        Accelerated::try_init(),
+        Err(BarrierError::Unsupported)
+    ));
 }

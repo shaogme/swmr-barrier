@@ -35,6 +35,8 @@ jobs:
       run: cargo test --lib --verbose
 
     - name: Run integration tests
+      env:
+        SWMR_REQUIRE_ACCELERATED: "1"
       run: cargo test --test integration_test --verbose --release
 
   # 2. Loom Concurrency Model Check (Run on Linux)
@@ -77,20 +79,37 @@ jobs:
         targets: x86_64-unknown-linux-musl
 
     - name: Build Tests (Musl)
+      id: musl-tests
+      shell: bash
       run: |
-        cargo test --target x86_64-unknown-linux-musl --no-run
+        cargo test --locked --target x86_64-unknown-linux-musl --no-run \
+          --lib --test integration_test --message-format=json-render-diagnostics > "$RUNNER_TEMP/musl-artifacts.jsonl"
+
+        artifact_path() {
+          jq -ers --arg name "$1" '
+            [.[] | select(
+              .reason == "compiler-artifact" and .profile.test
+              and .target.name == $name and .executable != null
+            ) | .executable]
+            | if length == 1 then .[0]
+              else error("expected one test executable for " + $name)
+              end
+          ' "$RUNNER_TEMP/musl-artifacts.jsonl"
+        }
+
+        unit_bin=$(artifact_path swmr_barrier)
+        integration_bin=$(artifact_path integration_test)
+        test -x "$unit_bin"
+        test -x "$integration_bin"
+        printf 'unit=%s\nintegration=%s\n' "$unit_bin" "$integration_bin" >> "$GITHUB_OUTPUT"
 
     - name: Run Unit Tests in QEMU
-      run: |
-        chmod +x scripts/qemu-test.sh
-        # Find the unit test binary (crate name swmr-barrier -> swmr_barrier)
-        UNIT_TEST_BIN=$(find target/x86_64-unknown-linux-musl/debug/deps -maxdepth 1 -name "swmr_barrier-*" -type f ! -name "*.*" | head -n 1)
-        echo "Found unit test: $UNIT_TEST_BIN"
-        ./scripts/qemu-test.sh "$UNIT_TEST_BIN"
+      env:
+        UNIT_TEST_BIN: ${{ steps.musl-tests.outputs.unit }}
+      run: bash scripts/qemu-test.sh "$UNIT_TEST_BIN"
 
     - name: Run Integration Tests in QEMU
-      run: |
-        # Find the integration test binary (test name integration_test)
-        INT_TEST_BIN=$(find target/x86_64-unknown-linux-musl/debug/deps -maxdepth 1 -name "integration_test-*" -type f ! -name "*.*" | head -n 1)
-        echo "Found integration test: $INT_TEST_BIN"
-        ./scripts/qemu-test.sh "$INT_TEST_BIN"
+      env:
+        INTEGRATION_TEST_BIN: ${{ steps.musl-tests.outputs.integration }}
+        SWMR_REQUIRE_ACCELERATED: "1"
+      run: bash scripts/qemu-test.sh "$INTEGRATION_TEST_BIN"

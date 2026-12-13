@@ -6,10 +6,19 @@
 
 #![cfg(not(feature = "loom"))]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
-use swmr_barrier::{heavy_barrier, light_barrier};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::env::var;
+use std::{
+    hint::spin_loop,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+use swmr_barrier::BarrierError;
+use swmr_barrier::{Accelerated, Backend, Portable};
 
 /// Number of iterations for stress tests.
 /// Higher values increase the chance of catching race conditions.
@@ -36,7 +45,7 @@ fn test_basic_ordering() {
 
         let writer = thread::spawn(move || {
             x_writer.store(1, Ordering::Relaxed);
-            heavy_barrier();
+            Portable.try_heavy().unwrap();
             y_writer.store(1, Ordering::Relaxed);
         });
 
@@ -45,7 +54,7 @@ fn test_basic_ordering() {
 
         let reader = thread::spawn(move || {
             let r_y = y_reader.load(Ordering::Relaxed);
-            light_barrier();
+            Portable.light();
             let r_x = x_reader.load(Ordering::Relaxed);
 
             // If we see the second store (Y=1), we must see the first store (X=1)
@@ -73,7 +82,7 @@ fn test_swmr_ordering() {
 
         let writer = thread::spawn(move || {
             x_writer.store(1, Ordering::Relaxed);
-            heavy_barrier();
+            Portable.try_heavy().unwrap();
             y_writer.store(1, Ordering::Relaxed);
         });
 
@@ -84,7 +93,7 @@ fn test_swmr_ordering() {
 
                 thread::spawn(move || {
                     let r_y = y_reader.load(Ordering::Relaxed);
-                    light_barrier();
+                    Portable.light();
                     let r_x = x_reader.load(Ordering::Relaxed);
 
                     if r_y == 1 {
@@ -120,7 +129,7 @@ fn test_seqlock_pattern() {
         for i in 1..=ITERATIONS {
             // Update data first
             data_writer.store(i, Ordering::Relaxed);
-            heavy_barrier();
+            Portable.try_heavy().unwrap();
             // Then publish version
             ver_writer.store(i, Ordering::Relaxed);
         }
@@ -137,7 +146,7 @@ fn test_seqlock_pattern() {
                 let mut reads = 0u64;
                 loop {
                     let v1 = ver_reader.load(Ordering::Relaxed);
-                    light_barrier();
+                    Portable.light();
                     let d = data_reader.load(Ordering::Relaxed);
 
                     // If we see version V, data must be >= V
@@ -183,9 +192,9 @@ fn test_multi_variable_ordering() {
 
         let writer = thread::spawn(move || {
             a_w.store(1, Ordering::Relaxed);
-            heavy_barrier();
+            Portable.try_heavy().unwrap();
             b_w.store(1, Ordering::Relaxed);
-            heavy_barrier();
+            Portable.try_heavy().unwrap();
             c_w.store(1, Ordering::Relaxed);
         });
 
@@ -193,9 +202,9 @@ fn test_multi_variable_ordering() {
 
         let reader = thread::spawn(move || {
             let r_c = c_r.load(Ordering::Relaxed);
-            light_barrier();
+            Portable.light();
             let r_b = b_r.load(Ordering::Relaxed);
-            light_barrier();
+            Portable.light();
             let r_a = a_r.load(Ordering::Relaxed);
 
             // If we see C=1, we must see B=1 and A=1
@@ -219,6 +228,10 @@ fn test_multi_variable_ordering() {
 /// This tests bidirectional synchronization where both sides use barriers.
 #[test]
 fn test_ping_pong() {
+    ping_pong(Portable);
+}
+
+fn ping_pong<B: Backend + Copy + 'static>(backend: B) {
     let flag = Arc::new(AtomicUsize::new(0));
     let data = Arc::new(AtomicUsize::new(0));
 
@@ -235,16 +248,16 @@ fn test_ping_pong() {
             // Wait for our turn (flag == 2*i)
             loop {
                 let f = flag_a.load(Ordering::Relaxed);
-                light_barrier();
+                backend.light();
                 if f == 2 * i {
                     break;
                 }
-                std::hint::spin_loop();
+                spin_loop();
             }
 
             // Write data and signal
             data_a.store(2 * i + 1, Ordering::Relaxed);
-            heavy_barrier();
+            backend.try_heavy().unwrap();
             flag_a.store(2 * i + 1, Ordering::Relaxed);
         }
     });
@@ -254,11 +267,11 @@ fn test_ping_pong() {
             // Wait for our turn (flag == 2*i + 1)
             loop {
                 let f = flag_b.load(Ordering::Relaxed);
-                light_barrier();
+                backend.light();
                 if f == 2 * i + 1 {
                     break;
                 }
-                std::hint::spin_loop();
+                spin_loop();
             }
 
             // Verify data is correct
@@ -274,7 +287,7 @@ fn test_ping_pong() {
 
             // Write our data and signal
             data_b.store(2 * i + 2, Ordering::Relaxed);
-            heavy_barrier();
+            backend.try_heavy().unwrap();
             flag_b.store(2 * i + 2, Ordering::Relaxed);
         }
     });
@@ -283,38 +296,25 @@ fn test_ping_pong() {
     thread_b.join().unwrap();
 }
 
-/// Linux-specific test: Verify that OS-accelerated barriers (membarrier) are enabled.
-///
-/// This test ensures that on Linux kernels 4.3+, the library successfully
-/// registers and uses either MEMBARRIER_CMD_PRIVATE_EXPEDITED (4.14+) or MEMBARRIER_CMD_SHARED (4.3+)
-/// for zero-cost reader barriers.
-///
-/// 此测试确保在 Linux 内核 4.3+ 上，库成功注册并使用
-/// MEMBARRIER_CMD_PRIVATE_EXPEDITED (4.14+) 或 MEMBARRIER_CMD_SHARED (4.3+) 实现零开销读取屏障。
 #[test]
-#[cfg(target_os = "linux")]
-fn test_linux_membarrier_acceleration_enabled() {
-    assert!(
-        swmr_barrier::is_accelerated(),
-        "MEMBARRIER (SHARED or PRIVATE_EXPEDITED) should be supported on Linux kernel 4.3+. \
-         If this test fails, either the kernel is too old (< 4.3) or membarrier registration failed."
-    );
-    println!("Linux membarrier acceleration is enabled (IS_ACCELERATED = true)");
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn test_native_accelerated_ping_pong() {
+    let backend = match Accelerated::try_init() {
+        Ok(backend) => backend,
+        Err(error) if var("SWMR_REQUIRE_ACCELERATED").as_deref() != Ok("1") => {
+            eprintln!("Skipping OS-accelerated ping-pong: {error}");
+            return;
+        }
+        Err(error) => panic!("OS acceleration required: {error}"),
+    };
+    ping_pong(backend);
 }
 
-/// Windows-specific test: Verify that FlushProcessWriteBuffers is available.
-///
-/// On Windows Vista and later, this should always return true.
-///
-/// Windows 专用测试：验证 FlushProcessWriteBuffers 是否可用。
-/// 在 Windows Vista 及更高版本上，这应始终返回 true。
 #[test]
-#[cfg(target_os = "windows")]
-fn test_windows_acceleration_enabled() {
-    assert!(
-        swmr_barrier::is_accelerated(),
-        "acceleration should be enabled on Windows (Vista+). \
-         If this fails, FlushProcessWriteBuffers was not found."
-    );
-    println!("Windows acceleration is enabled (IS_ACCELERATED = true)");
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn test_unsupported_platform() {
+    assert!(matches!(
+        Accelerated::try_init(),
+        Err(BarrierError::Unsupported)
+    ));
 }

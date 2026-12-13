@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eo pipefail
 
 # Arguments
 # $1: Path to the test binary
@@ -75,6 +75,10 @@ fi
 cp "$TEST_BINARY" ./test_binary
 
 # Create init script
+REQUIRE_ACCELERATED=0
+if [ "${SWMR_REQUIRE_ACCELERATED:-}" = 1 ]; then
+    REQUIRE_ACCELERATED=1
+fi
 cat > init <<EOF
 #!/busybox sh
 /busybox mount -t proc proc /proc
@@ -85,7 +89,7 @@ echo "STARTING TEST in QEMU (Kernel 4.9)"
 echo "========================================"
 
 # Run the test
-/test_binary
+SWMR_REQUIRE_ACCELERATED=$REQUIRE_ACCELERATED /test_binary
 EXIT_CODE=\$?
 
 echo "========================================"
@@ -104,18 +108,25 @@ cd ..
 
 # 3. Run QEMU
 echo "Booting QEMU..."
+# -cpu max: Expose modern instructions required by the statically linked BusyBox.
 # -kernel: The Linux kernel
 # -initrd: Our packed filesystem
 # -nographic: Output to console
 # -append: Kernel parameters (console redirection)
 # -monitor none: Disable QEMU monitor
 # -no-reboot: Exit QEMU when guest reboots/shuts down
-qemu-system-x86_64 \
+transcript=$(mktemp)
+trap 'rm -f "$transcript"' EXIT
+timeout 600s qemu-system-x86_64 \
+    -cpu max \
     -kernel vmlinuz-vanilla \
     -initrd initramfs.img \
     -nographic \
     -append "console=ttyS0 panic=1 init=/init ramdisk_size=102400" \
     -monitor none \
-    -no-reboot
+    -no-reboot 2>&1 | tee "$transcript"
 
-echo "QEMU exited."
+if ! tr -d '\r' < "$transcript" | grep -x 'TEST FINISHED with exit code: 0' >/dev/null; then
+    echo "Guest tests did not report success" >&2
+    exit 1
+fi
