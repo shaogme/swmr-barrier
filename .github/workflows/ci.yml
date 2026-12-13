@@ -24,12 +24,12 @@ jobs:
       - run: cargo build --locked
       - run: cargo test --locked --lib
       - run: cargo test --locked --doc
-      - name: Native smoke tests (all features must remain native)
+      - name: Native smoke tests
         shell: bash
         env:
           SWMR_REQUIRE_ACCELERATED: "1"
         run: |
-          cargo test --release --locked --all-features --test integration_test -- --color never --test-threads=1 | tee native.log
+          cargo test --release --locked --test integration_test -- --color never --test-threads=1 | tee native.log
           grep -F 'test portable_store_load ... ok' native.log
       - name: Native stress on distinct allowed CPUs
         if: runner.os != 'macOS'
@@ -41,9 +41,9 @@ jobs:
           cargo test --release --locked --test integration_test store_load -- --color never --show-output --test-threads=1 | tee stress.log
           grep -F 'test native_accelerated_store_load_and_ping_pong ... ok' stress.log
           grep -F 'test portable_store_load ... ok' stress.log
-      - name: Normal dependency feature unification
+      - name: Native downstream smoke test
         if: matrix.os == 'ubuntu-latest'
-        run: bash scripts/check-feature-unification.sh
+        run: bash scripts/check-native-consumer.sh
 
   loom:
     name: Portable model check
@@ -58,7 +58,7 @@ jobs:
           RUSTFLAGS: --cfg swmr_loom
           RUSTDOCFLAGS: --cfg swmr_loom
         run: |
-          cargo test --release --locked --features loom --test loom_test -- --color never --show-output --test-threads=1 | tee model.log
+          cargo test --release --locked --test loom_test -- --color never --show-output --test-threads=1 | tee model.log
           grep -F 'test store_load_cannot_both_miss ... ok' model.log
           grep -F 'test acceleration_is_unavailable_with_loom ... ok' model.log
 

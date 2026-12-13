@@ -1,6 +1,6 @@
 # swmr-barrier
 
-为单写多读协议提供显式的轻、重屏障。包括 `--all-features` 在内的原生构建均支持 `no_std`。仅显式传入 `--cfg swmr_loom` 时才替换为 Loom 栅栏。[English](https://github.com/shaogme/swmr-barrier/blob/main/README.md)
+为单写多读协议提供显式的轻、重屏障。原生构建支持 `no_std`。仅显式传入 `--cfg swmr_loom` 时才替换为 Loom 栅栏。[English](https://github.com/shaogme/swmr-barrier/blob/main/README.md)
 
 ## 在启动读者之前选择后端
 
@@ -76,13 +76,13 @@ match report.result {
 ## 原生测试与模型验证
 
 ```sh
-cargo test --locked --all-features
+cargo test --locked
 # Linux、Windows 原生压力测试，要求至少两个可用逻辑 CPU。
 SWMR_STRESS=1 SWMR_REQUIRE_ACCELERATED=1 cargo test --locked --release --test integration_test store_load -- --show-output --test-threads=1
 # 所有参与协议的 crate 一起使用独立的模型构建。
-RUSTFLAGS="--cfg swmr_loom" RUSTDOCFLAGS="--cfg swmr_loom" cargo test --release --locked --features loom --test loom_test -- --show-output
+RUSTFLAGS="--cfg swmr_loom" RUSTDOCFLAGS="--cfg swmr_loom" cargo test --release --locked --test loom_test -- --show-output
 ```
 
-兼容保留 Cargo 的 `loom` 特性，但**它不再切换栅栏实现**。请对整个 Rust 依赖图传递上述 cfg；旧版 `swmr-cell` 与 `smr-swap` 的模型测试还需启用各自的 `--features loom`，避免把 Loom 原子与未建模的栅栏混用。Loom 只验证便携协议。原生压力测试会检查工作线程绑定的 CPU，报告实际选用的系统命令和成功轮次。Linux 4.9.161 的单 vCPU QEMU 测试仅验证兼容性，不是跨核证据。
+自 0.2.2 起，本 crate 不再提供 Cargo 的 `loom` 特性。升级前请移除对 `swmr-barrier/loom` 的转发；如果旧版依赖仍请求该特性，请更新该依赖，或暂留在 0.2.1。请把 `--cfg swmr_loom` 传给整个 Rust 依赖图。运行 `swmr-cell` 或 `smr-swap` 等下游 crate 的模型测试时，仍按需启用它们各自的 `loom` 特性，避免把 Loom 原子与未建模的栅栏混用。Loom 只验证便携协议。原生压力测试会检查工作线程绑定的 CPU，报告实际选用的系统命令和成功轮次。Linux 4.9.161 的单 vCPU QEMU 测试仅验证兼容性，不是跨核证据。
 
 `cargo run --release --locked --example barrier_latency` 单列首次初始化时间，将两个线程绑定到不同的可用逻辑 CPU 后分别测量重复探测与稳定期重屏障的 p50/p99。默认限于进程内，显式传入 `-- --allow-global` 才允许可能昂贵的全局试执行。墙钟耗时包含计时和调度开销，不能据此推断系统吞吐量。
