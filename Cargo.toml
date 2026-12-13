@@ -1,18 +1,22 @@
 [package]
 name = "swmr-barrier"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["ShaoG <shaog.rs@gmail.com>"]
 description = "Asymmetric Heavy-Light memory barriers for Single-Writer Multi-Reader (SWMR) scenarios, optimized for zero-cost readers."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/ShaoG-R/swmr-barrier"
+repository = "https://github.com/shaogme/swmr-barrier"
 documentation = "https://docs.rs/swmr-barrier"
 keywords = ["barrier", "memory-barrier", "swmr", "concurrency", "membarrier"]
 categories = ["concurrency", "os", "hardware-support"]
 
 [features]
 default = []
-loom = ["dep:loom"]
+# Compatibility only. A normal dependency cannot opt the entire graph into Loom.
+loom = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(swmr_loom)'] }
 
 # --- Linux Dependencies ---
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -26,7 +30,5 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation"
 ] }
 
-# --- Loom Dependencies ---
-[dependencies.loom]
-version = "0.7"
-optional = true
+[target.'cfg(swmr_loom)'.dependencies]
+loom = "0.7"
